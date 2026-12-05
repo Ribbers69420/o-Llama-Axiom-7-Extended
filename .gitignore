@@ -1,0 +1,14 @@
+node_modules/
+.next/
+.next-desktop/
+.next-desktop-api-stash/
+dist/
+dist-electron/
+out/
+build/
+coverage/
+*.tsbuildinfo
+.DS_Store
+*.log
+.env*
+!.env.example

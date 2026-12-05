@@ -1,0 +1,123 @@
+name: Build AXIOM-7 Windows 11 Desktop (v2.6.0)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Cache npm and Electron downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/AppData/Local/npm-cache
+            ~/AppData/Local/electron/Cache
+            ~/AppData/Local/electron-builder/Cache
+          key: ${{ runner.os }}-axiom7-deps-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-axiom7-deps-
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          if (Test-Path "package-lock.json") {
+            npm ci --no-audit --no-fund
+          } else {
+            npm install --no-audit --no-fund
+          }
+
+      - name: Run unit, crypto, protocol, and UQCF tests
+        run: npm test
+
+      - name: Stage canonical assets and Windows 11 multi-resolution icon.ico
+        run: npm run stage:assets
+
+      - name: Build Windows 11 NSIS Setup, Portable EXE, and Unpacked Runtime
+        run: npm run dist:win
+
+      - name: Run automated Windows --smoke-test harness
+        shell: pwsh
+        run: |
+          $workDir = (Get-Location).Path
+          $exe = Join-Path $workDir "dist\win-unpacked\AXIOM-7 Guardian of Truth.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Expected unpacked executable not found at $exe"
+          }
+          $proc = Start-Process -FilePath $exe -WorkingDirectory $workDir -ArgumentList "--smoke-test=dist/smoke-report.json" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "AXIOM-7 smoke test exited with code $($proc.ExitCode)"
+          }
+          if (-not (Test-Path "dist/smoke-report.json")) {
+            throw "Smoke test exited 0 but did not write dist/smoke-report.json"
+          }
+          $report = Get-Content dist/smoke-report.json -Raw | ConvertFrom-Json
+          Write-Host "Smoke test status: $($report.status) | Cold boot: $($report.coldBootMs) ms | WASM ABI: $($report.checks.wasmAbi)"
+          if ($report.status -ne "PASSED") {
+            throw "AXIOM-7 smoke test reported FAILED status"
+          }
+
+      - name: Generate FIPS 180-4 SHA-256 Checksums
+        shell: pwsh
+        run: |
+          $files = @(
+            "dist\AXIOM-7-Setup-2.6.0.exe",
+            "dist\AXIOM-7-Guardian-of-Truth-2.6.0-Portable.exe",
+            "dist\win-unpacked\AXIOM-7 Guardian of Truth.exe"
+          )
+          $lines = foreach ($file in $files) {
+            if (Test-Path $file) {
+              $hash = (Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($file -replace '\\', '/')"
+            }
+          }
+          $lines | Set-Content -Path dist/SHA256SUMS.txt -Encoding UTF8
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Upload Windows 11 Installers, Unpacked Runtime & Verification Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AXIOM-7-Windows11-v2.6.0
+          retention-days: 90
+          path: |
+            dist/AXIOM-7-Setup-2.6.0.exe
+            dist/AXIOM-7-Guardian-of-Truth-2.6.0-Portable.exe
+            dist/win-unpacked/**
+            dist/smoke-report.json
+            dist/SHA256SUMS.txt
+
+      - name: Publish Permanent GitHub Release Assets (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release create $tag `
+            dist/AXIOM-7-Setup-2.6.0.exe `
+            dist/AXIOM-7-Guardian-of-Truth-2.6.0-Portable.exe `
+            dist/SHA256SUMS.txt `
+            dist/smoke-report.json `
+            --title "o-Llama · AXIOM-7 $tag (100% Offline Windows 11)" `
+            --notes "Permanent offline Windows 11 NSIS Setup, Portable EXE, SHA-256 checksums, and smoke-test report." `
+            --clobber
